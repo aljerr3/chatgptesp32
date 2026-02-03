@@ -1,0 +1,777 @@
+/*
+  Asistente GPT por Voz - ESP32
+  Graba audio, transcribe con Whisper, envía a GPT y reproduce respuesta con TTS
+
+  Habla en español → GPT responde en español con voz
+  Con pantalla OLED I2C para visualizar preguntas y respuestas
+*/
+
+#include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include <HTTPClient.h>
+#include <driver/i2s.h>
+#include <Wire.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+
+// ==================== CONFIGURACIÓN ====================
+
+// OLED configuración
+#define OLED_ENABLED true
+#define SCREEN_WIDTH 128
+#define SCREEN_HEIGHT 64
+#define OLED_RESET -1
+#define OLED_I2C_ADDR 0x3C
+
+// Pines I2C para OLED
+#define I2C_SDA 21
+#define I2C_SCL 22
+
+const char* WIFI_SSID = "turedwifi";
+const char* WIFI_PASS = "tuclave";
+const char* OPENAI_API_KEY = "tuapikey";
+
+// Pines INMP441 (Micrófono)
+#define I2S_MIC_WS    25
+#define I2S_MIC_SCK   33
+#define I2S_MIC_SD    32
+
+// Pines MAX98357A (Amplificador)
+#define I2S_SPK_DIN   27
+#define I2S_SPK_BCLK  14
+#define I2S_SPK_LRC   12
+
+// Botón BOOT
+#define BTN_PIN 0
+
+// Configuración de audio
+#define SAMPLE_RATE_MIC  8000
+#define SAMPLE_RATE_SPK  24000
+#define RECORD_SECONDS   5
+#define CHUNK_SIZE       8000
+
+#define MIC_BUFFER_SIZE  (SAMPLE_RATE_MIC * RECORD_SECONDS * 2)
+
+// ==================== VARIABLES GLOBALES ====================
+
+uint8_t* micBuffer = nullptr;
+bool recording = false;
+
+WiFiClientSecure whisperClient;
+
+Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
+bool oledReady = false;
+
+String displayLine1 = "";
+String displayLine2 = "";
+String displayLine3 = "";
+String displayLine4 = "";
+
+
+
+// ==================== FUNCIONES PANTALLA OLED ====================
+
+void initOLED() {
+  if (!OLED_ENABLED) return;
+
+  Wire.begin(I2C_SDA, I2C_SCL);
+  Wire.setClock(400000);
+
+  if (display.begin(SSD1306_SWITCHCAPVCC, OLED_I2C_ADDR)) {
+    oledReady = true;
+    display.clearDisplay();
+    display.setTextSize(1);
+    display.setTextColor(SSD1306_WHITE);
+    display.setCursor(0, 0);
+    display.println("ASISTENTE GPT");
+    display.println("ESP32 + OpenAI");
+    display.println("Inicializando...");
+    display.display();
+    Serial.println("OLED inicializada OK");
+  } else {
+    Serial.println("ERROR: No se pudo inicializar OLED");
+    oledReady = false;
+  }
+}
+
+void updateDisplay() {
+  if (!OLED_ENABLED || !oledReady) return;
+
+  display.clearDisplay();
+  display.setTextSize(1);
+  display.setTextColor(SSD1306_WHITE);
+
+  display.setCursor(0, 0);
+  display.println(displayLine1);
+  display.setCursor(0, 16);
+  display.println(displayLine2);
+  display.setCursor(0, 32);
+  display.println(displayLine3);
+  display.setCursor(0, 48);
+  display.println(displayLine4);
+
+  display.display();
+}
+
+void showText(String line1, String line2 = "", String line3 = "") {
+  if (!OLED_ENABLED || !oledReady) return;
+  displayLine1 = line1;
+  displayLine2 = line2;
+  displayLine3 = line3;
+  displayLine4 = "";
+  updateDisplay();
+}
+
+void showRecording(int seconds) {
+  if (!OLED_ENABLED || !oledReady) return;
+  displayLine1 = "** GRABANDO **";
+  displayLine2 = String(seconds) + " segundos";
+  displayLine3 = "Suelta para enviar";
+  displayLine4 = "";
+  updateDisplay();
+}
+
+void showProcessing(String step) {
+  if (!OLED_ENABLED || !oledReady) return;
+  displayLine1 = "Procesando...";
+  displayLine2 = step;
+  displayLine3 = "";
+  displayLine4 = "";
+  updateDisplay();
+}
+
+void showConversation(String question, String answer) {
+  if (!OLED_ENABLED || !oledReady) return;
+
+  if (question.length() > 40) question = question.substring(0, 37) + "...";
+  if (answer.length() > 40) answer = answer.substring(0, 37) + "...";
+
+  display.clearDisplay();
+  display.setTextSize(1);
+  display.setTextColor(SSD1306_WHITE);
+
+  // Pregunta
+  display.setCursor(0, 0);
+  display.println("TU:");
+  display.setCursor(0, 10);
+  display.println(question.substring(0, 21));
+  if (question.length() > 21) {
+    display.setCursor(0, 20);
+    display.println(question.substring(21, min((int)question.length(), 42)));
+  }
+
+  // Línea separadora
+  display.drawLine(0, 30, 128, 30, SSD1306_WHITE);
+
+  // Respuesta
+  display.setCursor(0, 34);
+  display.println("GPT:");
+  display.setCursor(0, 44);
+  display.println(answer.substring(0, 21));
+  if (answer.length() > 21) {
+    display.setCursor(0, 54);
+    display.println(answer.substring(21, min((int)answer.length(), 42)));
+  }
+
+  display.display();
+}
+
+void showReady() {
+  if (!OLED_ENABLED || !oledReady) return;
+
+  display.clearDisplay();
+  display.setTextSize(1);
+  display.setTextColor(SSD1306_WHITE);
+
+  display.setCursor(10, 0);
+  display.println("ASISTENTE GPT");
+
+  display.drawLine(0, 12, 128, 12, SSD1306_WHITE);
+
+  display.setCursor(0, 20);
+  display.println("Estado: LISTO");
+
+  display.setCursor(0, 36);
+  display.println("Manten presionado");
+  display.setCursor(0, 46);
+  display.println("BOOT para hablar");
+  display.setCursor(0, 56);
+  display.println("(max 5 segundos)");
+
+  display.display();
+}
+
+void showError(String error) {
+  if (!OLED_ENABLED || !oledReady) return;
+
+  display.clearDisplay();
+  display.setTextSize(1);
+  display.setTextColor(SSD1306_WHITE);
+  display.setCursor(20, 0);
+  display.println("!! ERROR !!");
+  display.drawLine(0, 12, 128, 12, SSD1306_WHITE);
+  display.setCursor(0, 24);
+  display.println(error);
+  display.display();
+}
+
+// ==================== CONFIGURACIÓN I2S MICRÓFONO ====================
+
+void setupI2S_Mic() {
+  i2s_config_t i2s_config = {
+    .mode = (i2s_mode_t)(I2S_MODE_MASTER | I2S_MODE_RX),
+    .sample_rate = SAMPLE_RATE_MIC,
+    .bits_per_sample = I2S_BITS_PER_SAMPLE_16BIT,
+    .channel_format = I2S_CHANNEL_FMT_ONLY_LEFT,
+    .communication_format = I2S_COMM_FORMAT_STAND_I2S,
+    .intr_alloc_flags = ESP_INTR_FLAG_LEVEL1,
+    .dma_buf_count = 8,
+    .dma_buf_len = 1024,
+    .use_apll = false,
+    .tx_desc_auto_clear = false,
+    .fixed_mclk = 0
+  };
+
+  i2s_driver_install(I2S_NUM_0, &i2s_config, 0, NULL);
+
+  i2s_pin_config_t pin_config = {
+    .mck_io_num = I2S_PIN_NO_CHANGE,
+    .bck_io_num = I2S_MIC_SCK,
+    .ws_io_num = I2S_MIC_WS,
+    .data_out_num = I2S_PIN_NO_CHANGE,
+    .data_in_num = I2S_MIC_SD
+  };
+
+  i2s_set_pin(I2S_NUM_0, &pin_config);
+  Serial.println("I2S Micrófono OK");
+}
+
+// ==================== CONFIGURACIÓN I2S PARLANTE ====================
+
+void setupI2S_Speaker() {
+  i2s_config_t i2s_config = {
+    .mode = (i2s_mode_t)(I2S_MODE_MASTER | I2S_MODE_TX),
+    .sample_rate = SAMPLE_RATE_SPK,
+    .bits_per_sample = I2S_BITS_PER_SAMPLE_16BIT,
+    .channel_format = I2S_CHANNEL_FMT_ONLY_LEFT,
+    .communication_format = I2S_COMM_FORMAT_STAND_I2S,
+    .intr_alloc_flags = ESP_INTR_FLAG_LEVEL1,
+    .dma_buf_count = 8,
+    .dma_buf_len = 64,
+    .use_apll = false,
+    .tx_desc_auto_clear = true,
+    .fixed_mclk = 0
+  };
+
+  i2s_driver_install(I2S_NUM_1, &i2s_config, 0, NULL);
+
+  i2s_pin_config_t pin_config = {
+    .mck_io_num = I2S_PIN_NO_CHANGE,
+    .bck_io_num = I2S_SPK_BCLK,
+    .ws_io_num = I2S_SPK_LRC,
+    .data_out_num = I2S_SPK_DIN,
+    .data_in_num = I2S_PIN_NO_CHANGE
+  };
+
+  i2s_set_pin(I2S_NUM_1, &pin_config);
+  i2s_zero_dma_buffer(I2S_NUM_1);
+  Serial.println("I2S Parlante OK");
+}
+
+// ==================== GRABAR Y TRANSCRIBIR ====================
+
+String recordAndTranscribe() {
+  Serial.println("Iniciando grabación...");
+  Serial.printf("Heap: %d\n", ESP.getFreeHeap());
+
+  whisperClient.setInsecure();
+  whisperClient.setTimeout(60);
+
+  if (!whisperClient.connect("api.openai.com", 443)) {
+    Serial.println("Error conexión Whisper");
+    showError("Sin conexion API");
+    return "";
+  }
+  Serial.println("Conectado a Whisper");
+
+  String boundary = "----ESP32Boundary";
+
+  String head = "--" + boundary + "\r\n";
+  head += "Content-Disposition: form-data; name=\"file\"; filename=\"audio.wav\"\r\n";
+  head += "Content-Type: audio/wav\r\n\r\n";
+
+  String model = "\r\n--" + boundary + "\r\n";
+  model += "Content-Disposition: form-data; name=\"model\"\r\n\r\n";
+  model += "whisper-1";
+
+  String language = "\r\n--" + boundary + "\r\n";
+  language += "Content-Disposition: form-data; name=\"language\"\r\n\r\n";
+  language += "es";
+
+  String tail = "\r\n--" + boundary + "--\r\n";
+
+  i2s_zero_dma_buffer(I2S_NUM_0);
+  delay(100);
+
+  uint32_t totalRecorded = 0;
+  uint32_t maxBytes = SAMPLE_RATE_MIC * RECORD_SECONDS * 2;
+  int lastSecond = 0;
+
+  uint8_t* tempBuffer = (uint8_t*)malloc(maxBytes);
+  if (!tempBuffer) {
+    Serial.printf("Sin memoria para grabar (necesita %d, hay %d)\n", maxBytes, ESP.getFreeHeap());
+    showError("Sin memoria");
+    whisperClient.stop();
+    return "";
+  }
+
+  showRecording(0);
+
+  while (digitalRead(BTN_PIN) == LOW && totalRecorded < maxBytes) {
+    size_t bytesRead = 0;
+    size_t toRead = min((size_t)CHUNK_SIZE, (size_t)(maxBytes - totalRecorded));
+
+    i2s_read(I2S_NUM_0, tempBuffer + totalRecorded, toRead, &bytesRead, 100);
+
+    if (bytesRead > 0) {
+      totalRecorded += bytesRead;
+
+      int currentSecond = totalRecorded / (SAMPLE_RATE_MIC * 2);
+      if (currentSecond != lastSecond) {
+        Serial.printf("Grabando: %d seg\n", currentSecond);
+        showRecording(currentSecond);
+        lastSecond = currentSecond;
+      }
+    }
+    yield();
+  }
+
+  if (totalRecorded < 8000) {
+    Serial.println("Grabación muy corta");
+    showError("Muy corto!");
+    free(tempBuffer);
+    whisperClient.stop();
+    return "";
+  }
+
+  Serial.printf("Grabación: %d bytes (%.1f seg)\n", totalRecorded, totalRecorded / (float)(SAMPLE_RATE_MIC * 2));
+  showProcessing("Preparando audio...");
+
+  // Amplificar audio
+  int16_t* samples = (int16_t*)tempBuffer;
+  for (int i = 0; i < totalRecorded / 2; i++) {
+    int32_t amp = samples[i] * 64;
+    if (amp > 32767) amp = 32767;
+    if (amp < -32768) amp = -32768;
+    samples[i] = (int16_t)amp;
+  }
+
+  // WAV header
+  uint8_t wavHeader[44];
+  uint32_t fileSize = totalRecorded + 36;
+  uint32_t byteRate = SAMPLE_RATE_MIC * 1 * 16 / 8;
+
+  wavHeader[0] = 'R'; wavHeader[1] = 'I'; wavHeader[2] = 'F'; wavHeader[3] = 'F';
+  wavHeader[4] = fileSize & 0xFF; wavHeader[5] = (fileSize >> 8) & 0xFF;
+  wavHeader[6] = (fileSize >> 16) & 0xFF; wavHeader[7] = (fileSize >> 24) & 0xFF;
+  wavHeader[8] = 'W'; wavHeader[9] = 'A'; wavHeader[10] = 'V'; wavHeader[11] = 'E';
+  wavHeader[12] = 'f'; wavHeader[13] = 'm'; wavHeader[14] = 't'; wavHeader[15] = ' ';
+  wavHeader[16] = 16; wavHeader[17] = 0; wavHeader[18] = 0; wavHeader[19] = 0;
+  wavHeader[20] = 1; wavHeader[21] = 0;
+  wavHeader[22] = 1; wavHeader[23] = 0;
+  wavHeader[24] = SAMPLE_RATE_MIC & 0xFF; wavHeader[25] = (SAMPLE_RATE_MIC >> 8) & 0xFF;
+  wavHeader[26] = 0; wavHeader[27] = 0;
+  wavHeader[28] = byteRate & 0xFF; wavHeader[29] = (byteRate >> 8) & 0xFF;
+  wavHeader[30] = 0; wavHeader[31] = 0;
+  wavHeader[32] = 2; wavHeader[33] = 0;
+  wavHeader[34] = 16; wavHeader[35] = 0;
+  wavHeader[36] = 'd'; wavHeader[37] = 'a'; wavHeader[38] = 't'; wavHeader[39] = 'a';
+  wavHeader[40] = totalRecorded & 0xFF; wavHeader[41] = (totalRecorded >> 8) & 0xFF;
+  wavHeader[42] = (totalRecorded >> 16) & 0xFF; wavHeader[43] = (totalRecorded >> 24) & 0xFF;
+
+  uint32_t totalLen = head.length() + 44 + totalRecorded + model.length() + language.length() + tail.length();
+
+  whisperClient.println("POST /v1/audio/transcriptions HTTP/1.1");
+  whisperClient.println("Host: api.openai.com");
+  whisperClient.println("Authorization: Bearer " + String(OPENAI_API_KEY));
+  whisperClient.println("Content-Type: multipart/form-data; boundary=" + boundary);
+  whisperClient.println("Content-Length: " + String(totalLen));
+  whisperClient.println("Connection: close");
+  whisperClient.println();
+
+  whisperClient.print(head);
+  whisperClient.write(wavHeader, 44);
+
+  showProcessing("Enviando audio...");
+  size_t sent = 0;
+  while (sent < totalRecorded) {
+    size_t toSend = min((size_t)512, (size_t)(totalRecorded - sent));
+    whisperClient.write(tempBuffer + sent, toSend);
+    sent += toSend;
+    yield();
+  }
+
+  whisperClient.print(model);
+  whisperClient.print(language);
+  whisperClient.print(tail);
+
+  free(tempBuffer);
+
+  showProcessing("Transcribiendo...");
+
+  unsigned long timeout = millis() + 30000;
+  while (!whisperClient.available() && millis() < timeout) {
+    delay(100);
+  }
+
+  String response = "";
+  bool bodyStarted = false;
+
+  while (whisperClient.available() || whisperClient.connected()) {
+    if (whisperClient.available()) {
+      String line = whisperClient.readStringUntil('\n');
+      if (!bodyStarted) {
+        if (line == "\r") bodyStarted = true;
+      } else {
+        response += line;
+      }
+    } else {
+      delay(10);
+      if (!whisperClient.available()) break;
+    }
+  }
+
+  whisperClient.stop();
+  delay(100);
+
+  Serial.println("Whisper respuesta: " + response);
+
+  int textStart = response.indexOf("\"text\":\"");
+  if (textStart > 0) {
+    textStart += 8;
+    int textEnd = response.indexOf("\"", textStart);
+    return response.substring(textStart, textEnd);
+  }
+
+  return "";
+}
+
+// ==================== CONSULTAR GPT ====================
+
+String askGPT(String question) {
+  Serial.println("Consultando GPT...");
+  Serial.println("Pregunta: " + question);
+
+  HTTPClient http;
+  http.begin("https://api.openai.com/v1/chat/completions");
+  http.addHeader("Authorization", String("Bearer ") + OPENAI_API_KEY);
+  http.addHeader("Content-Type", "application/json");
+  http.setTimeout(30000);
+
+  // Escapar caracteres especiales
+  question.replace("\\", "\\\\");
+  question.replace("\"", "\\\"");
+  question.replace("\n", " ");
+  question.replace("\r", "");
+  question.replace("\t", " ");
+
+  String jsonBody = "{\"model\":\"gpt-4o-mini\",\"messages\":[{\"role\":\"system\",\"content\":\"Eres un asistente útil y amigable. Responde siempre en español. Sé conciso, tus respuestas no deben superar 2-3 oraciones ya que serán reproducidas por voz. Si te preguntan quién eres, di que eres un asistente de voz creado con ESP32.\"},{\"role\":\"user\",\"content\":\"" + question + "\"}],\"max_tokens\":300,\"temperature\":0.7}";
+
+  Serial.println("Enviando a GPT...");
+  int httpCode = http.POST(jsonBody);
+  String gptResponse = "";
+
+  if (httpCode > 0) {
+    String response = http.getString();
+    Serial.println("GPT HTTP code: " + String(httpCode));
+
+    int contentStart = response.indexOf("\"content\":");
+    if (contentStart > 0) {
+      contentStart = response.indexOf("\"", contentStart + 10);
+      if (contentStart > 0) {
+        contentStart += 1;
+        int contentEnd = contentStart;
+        while (contentEnd < (int)response.length()) {
+          contentEnd = response.indexOf("\"", contentEnd);
+          if (contentEnd > 0 && response.charAt(contentEnd - 1) != '\\') break;
+          contentEnd++;
+        }
+        gptResponse = response.substring(contentStart, contentEnd);
+        gptResponse.replace("\\n", " ");
+        gptResponse.replace("\\\"", "\"");
+      }
+    }
+
+  } else {
+    Serial.println("Error HTTP: " + String(httpCode));
+  }
+
+  http.end();
+
+  Serial.println("GPT respuesta: " + gptResponse);
+  return gptResponse;
+}
+
+// ==================== TEXT TO SPEECH STREAMING ====================
+
+bool streamTTS(String text) {
+  Serial.println("Generando voz...");
+  Serial.printf("Heap libre: %d\n", ESP.getFreeHeap());
+
+  showProcessing("Generando voz...");
+  delay(2000);
+
+  WiFiClientSecure client;
+  client.setInsecure();
+  client.setTimeout(60);
+
+  showProcessing("Conectando TTS...");
+
+  for (int i = 0; i < 5; i++) {
+    if (client.connect("api.openai.com", 443)) {
+      Serial.println("TTS Conectado!");
+      break;
+    }
+    Serial.printf("Reintento TTS %d/5...\n", i + 1);
+    delay(1000);
+  }
+
+  if (!client.connected()) {
+    Serial.println("Error conexión TTS");
+    showError("Error TTS");
+    return false;
+  }
+
+  text.replace("\"", "\\\"");
+  String body = "{\"model\":\"tts-1\",\"input\":\"" + text + "\",\"voice\":\"alloy\",\"response_format\":\"pcm\",\"speed\":1.0}";
+
+  String request = "POST /v1/audio/speech HTTP/1.1\r\n";
+  request += "Host: api.openai.com\r\n";
+  request += "Authorization: Bearer " + String(OPENAI_API_KEY) + "\r\n";
+  request += "Content-Type: application/json\r\n";
+  request += "Content-Length: " + String(body.length()) + "\r\n";
+  request += "Connection: close\r\n\r\n";
+  request += body;
+
+  client.print(request);
+
+  unsigned long timeout = millis() + 30000;
+  while (!client.available() && millis() < timeout) {
+    delay(100);
+  }
+
+  if (!client.available()) {
+    Serial.println("Timeout TTS");
+    client.stop();
+    return false;
+  }
+
+  // Leer status
+  String statusLine = client.readStringUntil('\n');
+  Serial.println("TTS Status: " + statusLine);
+
+  // Saltar headers
+  while (client.available()) {
+    String line = client.readStringUntil('\n');
+    if (line == "\r" || line.length() == 0) break;
+  }
+
+  // Reproducir en streaming
+  Serial.println("Reproduciendo...");
+  showProcessing("Hablando...");
+
+  size_t bytesWritten;
+  int totalPlayed = 0;
+  uint8_t audioBuffer[1024];
+  int bufferPos = 0;
+
+  timeout = millis() + 60000;
+
+  while ((client.connected() || client.available()) && millis() < timeout) {
+    String chunkSizeStr = "";
+    unsigned long chunkTimeout = millis() + 5000;
+
+    while (millis() < chunkTimeout) {
+      if (client.available()) {
+        char c = client.read();
+        if (c == '\r') {
+          if (client.available()) client.read();
+          break;
+        }
+        if (c != '\n') chunkSizeStr += c;
+      } else {
+        delay(1);
+      }
+    }
+
+    if (chunkSizeStr.length() == 0) continue;
+
+    int chunkSize = strtol(chunkSizeStr.c_str(), NULL, 16);
+    if (chunkSize == 0) break;
+
+    int bytesRead = 0;
+    while (bytesRead < chunkSize) {
+      if (client.available()) {
+        audioBuffer[bufferPos++] = client.read();
+        bytesRead++;
+
+        if (bufferPos >= 2) {
+          int16_t sample = (int16_t)(audioBuffer[0] | (audioBuffer[1] << 8));
+          i2s_write(I2S_NUM_1, &sample, sizeof(sample), &bytesWritten, portMAX_DELAY);
+          totalPlayed += 2;
+
+          for (int i = 2; i < bufferPos; i++) {
+            audioBuffer[i - 2] = audioBuffer[i];
+          }
+          bufferPos -= 2;
+        }
+
+        timeout = millis() + 10000;
+      } else {
+        delay(1);
+      }
+    }
+
+    if (client.available()) client.read();
+    if (client.available()) client.read();
+  }
+
+  // Bytes restantes
+  while (bufferPos >= 2) {
+    int16_t sample = (int16_t)(audioBuffer[0] | (audioBuffer[1] << 8));
+    i2s_write(I2S_NUM_1, &sample, sizeof(sample), &bytesWritten, portMAX_DELAY);
+    totalPlayed += 2;
+    for (int i = 2; i < bufferPos; i++) {
+      audioBuffer[i - 2] = audioBuffer[i];
+    }
+    bufferPos -= 2;
+  }
+
+  // Silencio al final
+  int16_t silence = 0;
+  for (int i = 0; i < 500; i++) {
+    i2s_write(I2S_NUM_1, &silence, sizeof(silence), &bytesWritten, portMAX_DELAY);
+  }
+
+  client.stop();
+  Serial.printf("Audio reproducido: %d bytes\n", totalPlayed);
+  return totalPlayed > 0;
+}
+
+// ==================== SETUP ====================
+
+void setup() {
+  Serial.begin(115200);
+  delay(1000);
+
+  Serial.println("\n========================================");
+  Serial.println("   ASISTENTE GPT POR VOZ - ESP32");
+  Serial.println("   Habla en español, GPT responde");
+  Serial.println("   Con pantalla OLED + historial");
+  Serial.println("========================================\n");
+
+  pinMode(BTN_PIN, INPUT_PULLUP);
+
+  initOLED();
+  delay(100);
+
+  micBuffer = (uint8_t*)malloc(CHUNK_SIZE);
+  if (!micBuffer) {
+    Serial.println("ERROR: Sin memoria para mic buffer");
+    showError("Sin memoria!");
+    while (1) delay(1000);
+  }
+
+  Serial.printf("Heap libre: %d bytes\n", ESP.getFreeHeap());
+
+  showText("Iniciando", "Audio I2S...");
+  setupI2S_Mic();
+  setupI2S_Speaker();
+  delay(100);
+
+  // WiFi
+  showText("Conectando", "WiFi...");
+  Serial.print("Conectando WiFi");
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
+
+  int wifiAttempts = 0;
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(500);
+    Serial.print(".");
+    wifiAttempts++;
+    if (wifiAttempts % 4 == 0) {
+      showText("Conectando", "WiFi...", String(wifiAttempts / 2) + " seg");
+    }
+    if (wifiAttempts > 60) {
+      showError("WiFi timeout");
+      Serial.println("\nERROR: No se pudo conectar a WiFi");
+      break;
+    }
+  }
+
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.println(" OK!");
+    Serial.println("IP: " + WiFi.localIP().toString());
+    showText("WiFi OK!", WiFi.localIP().toString());
+    delay(1000);
+  }
+
+  Serial.println("\n>> Mantén presionado BOOT para hablar (máx 5 seg) <<\n");
+  showReady();
+}
+
+// ==================== LOOP ====================
+
+void loop() {
+  if (digitalRead(BTN_PIN) == LOW) {
+    delay(50);  // Debounce
+
+    if (digitalRead(BTN_PIN) == LOW && !recording) {
+      recording = true;
+
+      Serial.println("\n============ NUEVA CONSULTA ============");
+      Serial.printf("Heap: %d\n", ESP.getFreeHeap());
+
+      // 1. Grabar y transcribir
+      String question = recordAndTranscribe();
+
+      if (question.length() > 0) {
+        Serial.println("\n>>> PREGUNTA: " + question);
+
+        showProcessing("Pensando...");
+
+        // 2. Consultar GPT
+        String answer = askGPT(question);
+
+        if (answer.length() > 0) {
+          Serial.println("\n>>> RESPUESTA: " + answer);
+
+          showConversation(question, answer);
+          delay(1000);
+
+          showProcessing("Hablando...");
+
+          // 3. TTS
+          streamTTS(answer);
+
+          showConversation(question, answer);
+
+          Serial.println("\n============ COMPLETADO ============\n");
+        } else {
+          Serial.println("Error: GPT no respondió");
+          showError("Sin respuesta GPT");
+        }
+      } else {
+        Serial.println("Error: No se detectó audio");
+        showError("No se detecto audio");
+      }
+
+      delay(2000);
+      recording = false;
+      showReady();
+      Serial.println(">> Listo para nueva pregunta <<\n");
+    }
+  }
+
+  delay(10);
+}
